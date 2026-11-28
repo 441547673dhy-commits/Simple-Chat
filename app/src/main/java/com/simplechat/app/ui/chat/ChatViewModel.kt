@@ -1282,6 +1282,14 @@ class ChatViewModel(
         }
     }
 
+    /** 尾部易变内容的 token 估算（见 `tailText`）。 */
+    private fun tailTokenEstimate(): Int {
+        val tailChars = 40 +
+            (if (stored.memoryEnabled) stored.memoryTopK * 620 else 0) +
+            (if (stored.windowMaxCount > 0) 0 else stored.contextTailChars)
+        return (tailChars / 1.6f).toInt()
+    }
+
     private fun computeContextStats(input: StatsInput): ContextStats {
         val messages = input.messages
         val settings = input.settings
@@ -1323,7 +1331,14 @@ class ChatViewModel(
         val thinking = messages.mapNotNull { it.reasoningSeconds }
 
         return ContextStats(
-            usedTokens = ((TokenEstimate.ofAll(inContext) + attachmentTokens) * TOKEN_ESTIMATE_FACTOR).toInt(),
+            /*
+             * 尾部内容（当前时间 / 补段 / 检索片段）也要算进去，否则圆环会比真实请求小一截
+             * （2026-11-29：条数模式下圆环显示 232k，实际请求 445k 的那次就是这个原因）。
+             */
+            usedTokens = (
+                (TokenEstimate.ofAll(inContext) + attachmentTokens + tailTokenEstimate()) *
+                    TOKEN_ESTIMATE_FACTOR
+                ).toInt(),
             windowTokens = settings.model.contextWindow,
             messageCount = messages.size,
             totalTokens = TokenEstimate.ofAll(allTexts),
@@ -2577,6 +2592,15 @@ class ChatViewModel(
             }
         }
         val lastUserIndex = outgoingList.indexOfLast { it.role == MessageRole.USER }
+        /*
+         * 易变内容（当前时间 / 补段 / 检索）只发一次：挂到**真正发出去的最后一条用户消息**上。
+         *
+         * 2026-11-29 的 bug：这条消息如果因为"空内容/不可发送"被跳过，
+         * 尾部内容就整个丢了 —— 她于是看不见"现在几点"，也看不见补段，
+         * 表现是"答非所问 / 时间标错"。下面用 tailUsed 兜底。
+         */
+        val tailText = "\n\n" + currentTimeLine() + "\n\n" + volatileTail.toString().trimEnd()
+        var tailUsed = false
         outgoingList.forEachIndexed { index, message ->
             /*
              * 空消息不发：历史里出错/被中断的 assistant、既没正文也没附件的 user
@@ -2633,18 +2657,31 @@ class ChatViewModel(
                  * 在协议里是不合法的（会 400），而 AI 回复本来也不该带图。
                  */
                 content = if (message.role != MessageRole.USER || message.attachments.isEmpty()) {
+                    val isLast = index == lastUserIndex
+                    if (isLast) tailUsed = true
                     MessageContent.text(
-                        timed(message.content, message.createdAt) + if (index == lastUserIndex) {
-                            // 易变内容挂在**最后一条用户消息**上：这样历史前缀保持不变，缓存能命中
-                            "\n\n" + currentTimeLine() + "\n\n" + volatileTail.toString().trimEnd()
-                        } else "",
+                        timed(message.content, message.createdAt) + if (isLast) tailText else "",
                     )
                 } else {
-                    userContent(outgoing.content, outgoing.attachments)
+                    // 带附件的消息也要能挂尾部（以前这里直接丢了）
+                    val isLast = index == lastUserIndex
+                    if (isLast) tailUsed = true
+                    userContent(outgoing.content + if (isLast) tailText else "", outgoing.attachments)
                 },
             )
         }
 
+        // 兜底：最后一条用户消息被跳过时，把尾部挂到"实际发出去的最后一条用户消息"上
+        if (!tailUsed) {
+            val idx = request.indexOfLast { it.role == "user" }
+            if (idx >= 0) {
+                val old = request[idx]
+                val base = (old.content as? String) ?: old.content?.let { null }
+                if (base != null) {
+                    request[idx] = old.copy(content = base + tailText)
+                }
+            }
+        }
         if (request.none { it.role == "user" }) throw com.simplechat.app.data.AppTextException(R.string.error_no_sendable_messages)
         return request
     }
