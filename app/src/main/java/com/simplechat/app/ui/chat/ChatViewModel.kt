@@ -395,6 +395,7 @@ class ChatViewModel(
                     // `stored` 是已收集好的整份设置，直接读它。
                     stored.recentBudgetChars,
                     stored.windowMaxCount,
+                    stored.windowMaxTokens,
                 )
             }
                 .collectLatest { input ->
