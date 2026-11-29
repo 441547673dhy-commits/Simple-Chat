@@ -2550,7 +2550,7 @@ class ChatViewModel(
          */
         // 单位优先级：token（推荐）→ 条数（旧）→ 字符预算（最旧）
         val tokenBudget = if (snapshot.windowMaxTokens > 0) snapshot.windowMaxTokens
-            else (snapshot.model.contextWindow * 0.8f).toInt()
+            else (settings.model.contextWindow * 0.8f).toInt()
         val outgoingList = if (recentOnly && (snapshot.windowMaxTokens > 0 || snapshot.windowMaxCount > 0)) {
             selectByTokens(fullList, tokenBudget, pinnedIds)
                 ?: selectByImportance(fullList, snapshot.windowMaxCount, pinnedIds)
@@ -2676,9 +2676,11 @@ class ChatViewModel(
             val idx = request.indexOfLast { it.role == "user" }
             if (idx >= 0) {
                 val old = request[idx]
-                val base = (old.content as? String) ?: old.content?.let { null }
-                if (base != null) {
-                    request[idx] = old.copy(content = base + tailText)
+                val prim = old.content as? kotlinx.serialization.json.JsonPrimitive
+                if (prim != null && prim.isString) {
+                    request[idx] = old.copy(
+                        content = kotlinx.serialization.json.JsonPrimitive(prim.content + tailText),
+                    )
                 }
             }
         }
